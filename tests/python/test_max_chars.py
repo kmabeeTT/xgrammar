@@ -77,6 +77,71 @@ def test_max_chars_boundary_with_accepted_bitset() -> None:
     assert _allowed_token_ids(matcher, tokenizer_info) == list(range(0, 2048, 2)) + [2048]
 
 
+@pytest.mark.parametrize("end", ["</v>", "|>"])
+def test_max_chars_boundary_masks_match_token_acceptance(end: str) -> None:
+    # Tokens that share prefixes and run past the budget: at each step the mask must be exactly the
+    # tokens the matcher accepts. "|" sorts after the letters, so a token that leaves the value
+    # follows a sibling the budget rejects at the same byte.
+    words = ["a", "b", "ab", "abc", "abcd", "abcde", "bb", "bbb", "bbbb", "c", "cc", "ccc", "cccc"]
+    vocab = (
+        words + [w + end for w in words] + [w + end[:1] for w in words] + [end, end[:1], end[1:]]
+    )
+    tokenizer_info = xgr.TokenizerInfo(vocab)
+    grammar = f'start: value "{end}"\nvalue[max_chars=3]: TEXT\nTEXT: /[^{end[0]}]*/'
+    compiled = _compile(grammar, tokenizer_info)
+    for prefix in ([], ["a"], ["ab"], ["abc"], ["a", "b"], ["c", "c"]):
+        matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+        for word in prefix:
+            assert matcher.accept_token(vocab.index(word))
+        accepted = []
+        for token_id in range(len(vocab)):
+            if matcher.accept_token(token_id):
+                accepted.append(token_id)
+                matcher.rollback(1)
+        assert _allowed_token_ids(matcher, tokenizer_info) == accepted, prefix
+
+
+def test_max_chars_boundary_masks_match_token_acceptance_with_token_edges() -> None:
+    # A token past the budget can still be taken whole by a token edge, so the boundary check must
+    # try it as a token after its bytes are rejected.
+    vocab = ["a", "ab", "abc", "abcd", "abcde", "|>", "|", ">", "ab|>", "x"]
+    tokenizer_info = xgr.TokenizerInfo(vocab)
+    grammar = xgr.Grammar.from_ebnf(
+        'root ::= value "|>"\nvalue[max_chars=3] ::= ([a-e] | Token(4) | Token(9))*'
+    )
+    compiled = xgr.GrammarCompiler(tokenizer_info, cache_enabled=False).compile_grammar(grammar)
+    for prefix in ([], ["a"], ["ab"], ["abc"]):
+        matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+        for word in prefix:
+            assert matcher.accept_token(vocab.index(word))
+        accepted = []
+        for token_id in range(len(vocab)):
+            if matcher.accept_token(token_id):
+                accepted.append(token_id)
+                matcher.rollback(1)
+        assert _allowed_token_ids(matcher, tokenizer_info) == accepted, prefix
+
+
+def test_max_chars_boundary_masks_inside_a_character() -> None:
+    # Inside a token the budget runs out partway through a three-byte character. A sibling token
+    # that continues the character must be checked against the row before the budget was enforced,
+    # after a sibling that breaks the character was rejected from the enforced row.
+    vocab = [b"ab\xe4a", b"ab\xe4\xb8\xad|", b"ab\xe4\xb9\x80x|", b"a", b"|"]
+    tokenizer_info = xgr.TokenizerInfo(vocab)
+    compiled = _compile(
+        'start: (value | other) "|"\nvalue[max_chars=3]: /[^|]*/\nother: "ab\u4e40x"',
+        tokenizer_info,
+    )
+    matcher = xgr.GrammarMatcher(compiled, terminate_without_stop_token=True)
+    accepted = []
+    for token_id in range(len(vocab)):
+        if matcher.accept_token(token_id):
+            accepted.append(token_id)
+            matcher.rollback(1)
+    assert 1 in accepted
+    assert _allowed_token_ids(matcher, tokenizer_info) == accepted
+
+
 def test_max_chars_accept_string_is_transactional() -> None:
     tokenizer_info = xgr.TokenizerInfo([])
     compiled = _compile(
